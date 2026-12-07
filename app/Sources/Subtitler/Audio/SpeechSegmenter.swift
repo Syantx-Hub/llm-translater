@@ -11,7 +11,8 @@ import Foundation
 final class SpeechSegmenter {
     enum Event {
         /// `isPause`: sent the moment the speaker pauses, covering everything said so far.
-        case partial([Float], isPause: Bool)
+        /// `leadingSilence`: as for `.final`, so the words so far can be timed from the onset.
+        case partial([Float], isPause: Bool, leadingSilence: Int? = nil)
         /// `trailingSilence`: samples of silence at the end. A draft of the first
         /// `count - trailingSilence` samples already heard every word.
         /// `leadingSilence`: samples before the speech began (the pre-roll), or nil when the
@@ -132,12 +133,12 @@ final class SpeechSegmenter {
             // Draft right as the speaker pauses: if the pause turns into the end of the
             // utterance, the pipeline reuses this draft instead of decoding again.
             samplesSincePartial = 0
-            onEvent?(.partial(utterance, isPause: true))
+            onEvent?(.partial(utterance, isPause: true, leadingSilence: leadingSilence))
         } else if Double(utterance.count) >= maxSeconds * Double(sampleRate) {
             splitAtQuietestFrame()
         } else if samplesSincePartial >= partialEverySamples, speechFrames >= minSpeechFrames {
             samplesSincePartial = 0
-            onEvent?(.partial(utterance, isPause: false))
+            onEvent?(.partial(utterance, isPause: false, leadingSilence: leadingSilence))
         }
     }
 

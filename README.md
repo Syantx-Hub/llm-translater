@@ -49,7 +49,20 @@ For how it all works inside, and the AI concepts behind each part, see [docs/](d
   Best for subtitle files: translated in context, cached next to the file. Offline stays
   the default; nothing is sent unless you choose a cloud engine. See
   [docs/14-cloud-translation.md](docs/14-cloud-translation.md).
-- **Private** — audio never leaves the Mac and is never stored.
+- **Transcript and replay** (Transcript window) — every line of the session, with the
+  original and translation; hear any line from the last 3 minutes again, or slower,
+  whatever player it came from. With the Captions window's learning layout (original on
+  top, translation below) it works as a language-learning player.
+- **Look up words** (Transcript window) — click a word for its dictionary form
+  ("ging" → "gehen") and its entry from macOS's own offline dictionaries; while subtitles
+  translate with Gemma or a cloud model, ask what it means in that sentence.
+- **Pause after each line and shortcuts** — the video pauses when each line ends, so you
+  can read and replay it; from any app, ⌃⌥R pauses and replays the last line, ⌃⌥S slower,
+  ⌃⌥K plays or pauses, ⌃⌥P turns pausing after each line on or off. Pausing uses the
+  play/pause key, so it needs the Accessibility permission. macOS words that as control
+  of the whole Mac; Subtitler only ever sends the play/pause key.
+- **Private** — audio never leaves the Mac and is never saved: only the last 3 minutes
+  are kept in memory for replay, cleared when you start again or quit.
 
 ## Requirements
 

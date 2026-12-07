@@ -22,6 +22,9 @@ actor SyncTranslations {
     private var working = false
     /// Batch engines translate the whole file, starting here (the latest position asked for).
     private var cursor = 0
+    /// A new position asked for while a batch was running (a seek): where the next batch
+    /// goes, instead of carrying on after the one that just finished.
+    private var jump: Int?
     private var requests = 0
     private var stopped = false
     /// Where a whole-file run saves what it has, so later runs send nothing.
@@ -59,7 +62,7 @@ actor SyncTranslations {
         let wanted = sentences.groups(of: indices)
         if translator is BatchTranslating {
             guard let first = wanted.first(where: { done[$0] == nil }) else { return }
-            cursor = first
+            if working { jump = first } else { cursor = first }
         } else {
             let new = wanted.filter { done[$0] == nil && !queue.contains($0) }
             // Newest request first: after a jump, the lines near the new position matter most.
@@ -96,7 +99,8 @@ actor SyncTranslations {
                 let translations = try await batcher.translateBatch(lines, from: source, to: target, context: context, film: film.at(batch[0], of: total))
                 for (group, translation) in zip(batch, translations) { done[group] = translation }
                 requests += 1
-                cursor = batch.last! + 1
+                cursor = jump ?? batch.last! + 1
+                jump = nil
                 saveCache()
             } catch {
                 stopped = true

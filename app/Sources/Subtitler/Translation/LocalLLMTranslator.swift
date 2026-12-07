@@ -166,7 +166,7 @@ actor LocalLLMTranslator: BatchTranslating {
     }
 
     /// Greedy decoding under a GBNF grammar. Reuses the KV cache for the prompt's shared start.
-    private func generate(_ prompt: String, grammar: String, maxTokens: Int) throws -> String {
+    func generate(_ prompt: String, grammar: String, maxTokens: Int) throws -> String {
         guard let model, let context else { throw LlamaError.loadFailed(modelPath) }
         let vocab = llama_model_get_vocab(model)
         let input = Llama.tokenize(prompt, vocab: vocab)

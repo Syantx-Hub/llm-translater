@@ -1,5 +1,7 @@
 import AppKit
+import Carbon.HIToolbox
 import Foundation
+import NaturalLanguage
 
 enum SetupError: LocalizedError {
     case noSpeechModel
@@ -90,6 +92,18 @@ struct SubtitleLine: Identifiable, Equatable {
     let translation: String
 }
 
+/// A line heard this session, for the Transcript window: kept after it leaves the screen,
+/// with when it was spoken so its audio can be played again.
+struct TranscriptEntry: Identifiable, Equatable {
+    let id = UUID()
+    let original: String
+    let translation: String
+    /// The original's language, for looking up its words.
+    var language = "en"
+    let start: Date
+    let end: Date
+}
+
 extension SubtitleLine {
     /// A subtitle-file line keeps the same identity while it's on screen, so the overlay
     /// doesn't redraw it every tick.
@@ -145,9 +159,45 @@ final class AppState: ObservableObject {
     /// Moves the file's clock, in seconds: positive shows subtitles earlier. Applies live.
     @Published var syncOffset: Double { didSet { save(syncOffset, "syncOffset"); updateSyncedCaptions() } }
     private var syncTimer: Task<Void, Never>?
+    /// Each caption refresh is numbered; a slower, older one finishing late must not
+    /// put the previous line back on screen.
+    private var syncRefresh = 0
+    private var syncShownRefresh = 0
+    /// Subtitle-file sentence groups already in the transcript.
+    private var syncTranscribed: Set<Int> = []
+
+    /// Every line of the session (newest last), kept after Stop until the next Start.
+    @Published private(set) var transcript: [TranscriptEntry] = []
+    static let transcriptLimit = 1000
+    /// The last few minutes of audio, in memory only, so a line can be heard again.
+    let audioHistory = AudioHistory()
+    let clipPlayer = ClipPlayer()
+    let wordLookup = WordLookup()
+    /// What can explain a word in its sentence: the session's translator, when it's an LLM
+    /// (Gemma or a cloud model). Nil between sessions, when the model is freed.
+    var wordExplainer: WordExplaining? { resources.translator as? WordExplaining }
+    /// The language word explanations are written in: the captions' translation language.
+    var explanationLanguage: String { sessionCaptionLanguage ?? targetLanguage }
 
     /// Hide lines the recognizer was unsure about rather than show misheard words.
     @Published var hidesUnclearLines: Bool { didSet { save(hidesUnclearLines, "hidesUnclearLines") } }
+    /// For studying: pause the video when each line ends, like a language-learning player.
+    @Published var autoPause: Bool {
+        didSet {
+            save(autoPause, "autoPause")
+            if autoPause, !PlayerControl.hasAccess(ask: true) { notice = Self.accessNotice }
+            else if notice == Self.accessNotice { notice = nil }
+        }
+    }
+    static let accessNotice = "To pause your video, allow Subtitler in System Settings › Privacy & Security › Accessibility."
+    /// Subtitle-file sentence groups being spoken now, to notice when one ends.
+    private var syncActiveGroups: Set<Int> = []
+    /// The last group paused on: the clock can step back into a line and end it again
+    /// (a pause found in its last moments), which must not pause twice.
+    private var syncPausedGroup: Int?
+    /// When the play/pause key was last sent to pause. The sound takes a moment to stop,
+    /// so a second key right after would start the video again.
+    private var lastPause = Date.distantPast
     private var unclearCount = 0
     private var usesAppleSpeech = false
 
@@ -158,6 +208,9 @@ final class AppState: ObservableObject {
         }
         return mode.translates ? targetLanguage : spokenLanguage
     }
+
+    /// The language "original" lines are in: what's spoken, or the followed file's.
+    var originalLanguage: String { mode == .synced ? syncLanguage : spokenLanguage }
 
     private var spokenLanguage: String {
         detectedLanguage ?? (sourceLanguage == Languages.auto ? "en" : sourceLanguage)
@@ -193,6 +246,7 @@ final class AppState: ObservableObject {
         responsiveness = defaults.string(forKey: "responsiveness").flatMap(Responsiveness.init) ?? .balanced
         appleAutoHandover = defaults.object(forKey: "appleAutoHandover") as? Bool ?? true
         hidesUnclearLines = defaults.object(forKey: "hidesUnclearLines") as? Bool ?? true
+        autoPause = defaults.bool(forKey: "autoPause")
         syncOffset = defaults.double(forKey: "syncOffset")
     }
 
@@ -238,6 +292,13 @@ final class AppState: ObservableObject {
 
     private func run(_ id: Int) async {
         previewOnScreen = false
+        clipPlayer.stop()
+        wordLookup.close()
+        transcript = []
+        syncTranscribed = []
+        audioHistory.clear()
+        syncActiveGroups = []
+        syncPausedGroup = nil
         lastError = nil
         notice = nil
         unclearCount = 0
@@ -291,11 +352,12 @@ final class AppState: ObservableObject {
 
             let capture = AudioCaptureFactory.make()
             let router = owned.router
+            let history = audioHistory
             if sessionMode == .synced {
                 let silence = startSync(translator: translator, target: sessionTarget, session: id)
-                capture.onSamples = { router.send($0); silence.append($0) }
+                capture.onSamples = { router.send($0); silence.append($0); history.append($0) }
             } else {
-                capture.onSamples = { router.send($0) }
+                capture.onSamples = { router.send($0); history.append($0) }
             }
             // A segmenter always runs: it feeds Whisper, or, while Apple Speech transcribes,
             // tells the pipeline when the speaker pauses and which language is spoken.
@@ -356,7 +418,10 @@ final class AppState: ObservableObject {
                                   into owned: inout Resources, showProgress: Bool) async throws -> ([Float]) -> Void {
         guard #available(macOS 26.0, *) else { throw SetupError.noSpeechModel }
         let language = Self.name(of: locale)
-        let recognizer = AppleSpeechRecognizer(locale: locale)
+        // Results about every second instead of every ~4: showing the words as they're said
+        // (Transcribe) and finding the place in a subtitle file both need them soon. Translate
+        // shows finished lines only, so it keeps the slower, more accurate results.
+        let recognizer = AppleSpeechRecognizer(locale: locale, fastResults: sync != nil || mode == .transcribe)
         let (events, sink) = AsyncStream<AppleSpeechRecognizer.Event>.makeStream()
         recognizer.onEvent = { sink.yield($0) }
         owned.stopRecognizer = { await recognizer.stop() }
@@ -370,7 +435,7 @@ final class AppState: ObservableObject {
         owned.recognizerPump = Task {
             for await event in events {
                 switch event {
-                case .volatile(let text): await pipeline.submitVolatile(text)
+                case .volatile(let text, let started): await pipeline.submitVolatile(text, speechStartedAt: started)
                 case .final(let text, let ended, let started, let confidence):
                     await pipeline.submitFinal(text, speechEndedAt: ended, speechStartedAt: started, confidence: confidence)
                 }
@@ -559,19 +624,32 @@ final class AppState: ObservableObject {
             // say where the video is.
             if let spoken { sync?.observe(original, spoken: spoken) }
             updateSyncedCaptions()
-        case .line(let original, let translation, let seconds, _):
+        case .line(let original, let translation, let seconds, let spoken):
             draftHoldTask?.cancel()
             draft = nil
             lines.append(SubtitleLine(original: original, translation: translation))
             if lines.count > 3 { lines.removeFirst(lines.count - 3) }
+            // A line cut from longer speech has no start of its own: it follows the last one,
+            // but no further back than its words take to say (about 12 characters a second).
+            let end = spoken?.end ?? Date().addingTimeInterval(-seconds)
+            let earliest = end.addingTimeInterval(-min(12, max(3, Double(original.count) / 12)))
+            let start = spoken?.start ?? max(earliest, transcript.last?.end ?? earliest)
+            addToTranscript(original, translation, start: start, end: end)
+            if autoPause { pausePlayer() }
             latency = latency.map { $0 * 0.7 + seconds * 0.3 } ?? seconds
             scheduleHide()
         case .detectedLanguage(let code):
             detectedLanguage = code
             followLanguage(code, session: id)
         case .unclear:
+            // No line follows a dropped one: take its misheard words down now.
+            draftHoldTask?.cancel()
+            draft = nil
             unclearCount += 1
             notice = "Hid \(unclearCount) line\(unclearCount == 1 ? "" : "s") that were hard to hear."
+        case .partialLine(let text, let spoken):
+            // Only a subtitle file uses the words so far: to find its place sooner.
+            if sync?.observePartial(text, spoken: spoken) != nil { updateSyncedCaptions() }
         case .error(let message):
             lastError = message
         }
@@ -590,8 +668,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// How long finished words stay up while their line is on its way.
-    static let draftHold: TimeInterval = 2.5
+    /// How long finished words stay up while their line is on its way. Longer than the
+    /// pipeline may hold a half sentence for its rest, or the words blink off before it lands.
+    static let draftHold: TimeInterval = SubtitlePipeline.maxHold + 1
 
     private func holdDraft() {
         guard draft != nil else { return }
@@ -605,6 +684,93 @@ final class AppState: ObservableObject {
 
     private func save(_ value: Any, _ key: String) {
         defaults.set(value, forKey: key)
+    }
+
+    private func addToTranscript(_ original: String, _ translation: String, start: Date, end: Date) {
+        // Auto-detect before the language is known: guess it from the line, for word lookup.
+        let guessed = mode != .synced && sourceLanguage == Languages.auto && detectedLanguage == nil
+            ? NLLanguageRecognizer.dominantLanguage(for: original)?.rawValue : nil
+        transcript.append(TranscriptEntry(original: original, translation: translation, language: guessed ?? originalLanguage,
+                                          start: min(start, end), end: end))
+        if transcript.count > Self.transcriptLimit { transcript.removeFirst(transcript.count - Self.transcriptLimit) }
+    }
+
+    /// A little before and after the words, so the first and last sounds aren't cut.
+    private func clip(of entry: TranscriptEntry) -> [Float]? {
+        audioHistory.clip(from: entry.start.addingTimeInterval(-0.25), to: entry.end.addingTimeInterval(0.35))
+    }
+
+    /// Whether the line's audio is still kept (the last few minutes).
+    func canReplay(_ entry: TranscriptEntry) -> Bool { audioHistory.keeps(entry.start.addingTimeInterval(-0.25)) }
+
+    /// Plays the line's audio again, slower if asked.
+    func replay(_ entry: TranscriptEntry, slow: Bool = false) {
+        guard let samples = clip(of: entry) else { return }
+        clipPlayer.play(samples, slow: slow, id: entry.id)
+    }
+
+    /// Pauses the video if something is playing. The play/pause key toggles, so it's only
+    /// sent while sound is heard: never to start a paused video. Returns whether it paused.
+    @discardableResult
+    private func pausePlayer() -> Bool {
+        guard isRunning, Date().timeIntervalSince(lastPause) > 1.5, audioHistory.hearsSound() else { return false }
+        guard PlayerControl.hasAccess(ask: false) else {
+            if notice == nil { notice = Self.accessNotice } // don't cover other notices
+            return false
+        }
+        if notice == Self.accessNotice { notice = nil }
+        lastPause = Date()
+        PlayerControl.playPause()
+        return true
+    }
+
+    /// Shortcut: pause the video and hear the last line again.
+    func replayLastLine(slow: Bool) {
+        guard let last = transcript.last else { return }
+        let paused = pausePlayer()
+        Task {
+            // Let the player go quiet first, so the line isn't heard over the video.
+            if paused { try? await Task.sleep(for: .milliseconds(150)) }
+            replay(last, slow: slow)
+        }
+    }
+
+    /// Shortcut: play or pause the video from anywhere.
+    func playPausePlayer() {
+        guard PlayerControl.hasAccess(ask: true) else {
+            notice = Self.accessNotice
+            return
+        }
+        clipPlayer.stop()
+        PlayerControl.playPause()
+    }
+
+    /// ⌃⌥R hear the last line again, ⌃⌥S slower, ⌃⌥K play/pause, ⌃⌥P pause after each
+    /// line on or off. Called once by the app (not tests or headless runs).
+    func registerHotKeys() {
+        let keys = HotKeys.shared, modifiers = controlKey | optionKey
+        keys.register(key: kVK_ANSI_R, modifiers: modifiers) { [weak self] in self?.replayLastLine(slow: false) }
+        keys.register(key: kVK_ANSI_S, modifiers: modifiers) { [weak self] in self?.replayLastLine(slow: true) }
+        // K, as in video players: ⌃⌥Space is macOS's input-source switch.
+        keys.register(key: kVK_ANSI_K, modifiers: modifiers) { [weak self] in self?.playPausePlayer() }
+        keys.register(key: kVK_ANSI_P, modifiers: modifiers) { [weak self] in self?.autoPause.toggle() }
+    }
+
+    /// Of the groups no longer spoken, one whose last cue just ended (in the last second).
+    /// A gap between a group's cues, or a seek away from it, doesn't count as its end.
+    nonisolated static func endedGroup(left: Set<Int>, groups: [[Int]], cues: [SubtitleCue], at position: TimeInterval,
+                           except skipped: Int?) -> Int? {
+        left.sorted().first { group in
+            guard group != skipped, let last = groups[group].last else { return false }
+            return cues[last].end <= position && cues[last].end > position - 1
+        }
+    }
+
+    func clearTranscript() {
+        clipPlayer.stop()
+        wordLookup.close()
+        transcript = []
+        syncTranscribed = []
     }
 }
 
@@ -648,7 +814,7 @@ extension AppState {
     }
 
     /// Starts following the file: a clock driven by what's heard, lines translated just
-    /// ahead of it, and pause detection from digital silence.
+    /// ahead of it, and pause detection from silence or audio that stops arriving.
     fileprivate func startSync(translator: Translator, target: String, session id: Int) -> PlaybackSilenceDetector {
         let sync = SubtitleSync(cues: syncCues)
         self.sync = sync
@@ -673,6 +839,13 @@ extension AppState {
                     self.syncCloudStatus = status
                 }
             }
+        // Start translating now, from the top, instead of once the first line has been heard:
+        // getting ready (the cast lookup, names) and the first batches then happen while the
+        // film's opening plays, so its first lines are translated by the time they're due.
+        // Once the place is found, the work moves there.
+        Task { [syncTranslations, count = syncCues.count] in
+            await syncTranslations?.prefetch(cues: Array(0..<min(12, count)))
+        }
         let silence = PlaybackSilenceDetector()
         silence.onChange = { [weak self] silent, since in
             DispatchQueue.main.async {
@@ -685,6 +858,7 @@ extension AppState {
             while !Task.isCancelled {
                 // 50 ms: a line shows at most that late after its time.
                 try? await Task.sleep(for: .milliseconds(50))
+                silence.check()
                 await MainActor.run { self?.updateSyncedCaptions() }
             }
         }
@@ -698,10 +872,31 @@ extension AppState {
         // The offset moves the file's clock: positive shows subtitles earlier.
         let now = Date().addingTimeInterval(syncOffset)
         syncStatus = sync.status(at: now)
+        // A line just ended: the file knows exactly when, so pause right on it.
+        let active = Set(sentences.groups(of: sync.activeCues(at: now)))
+        // Only a line that just played to its end: not one left by a seek or a re-anchor.
+        if autoPause, case .synced = syncStatus, let position = sync.videoTime(at: now),
+           let ended = Self.endedGroup(left: syncActiveGroups.subtracting(active), groups: sentences.groups,
+                                       cues: syncCues, at: position, except: syncPausedGroup),
+           pausePlayer() {
+            syncPausedGroup = ended
+        }
+        syncActiveGroups = active
         let groups = sentences.groups(of: sync.shownCues(at: now))
+        syncRefresh += 1
+        let refresh = syncRefresh
+        // When each line's speech is heard, on the wall clock, so its audio can be replayed.
+        // The real clock, not the offset one: the offset only moves when lines show.
+        let videoTime = sync.videoTime(at: Date()) ?? 0
+        let spans = Dictionary(uniqueKeysWithValues: groups.map { group in
+            let cues = sentences.groups[group]
+            let wall = { (time: TimeInterval) in Date().addingTimeInterval(time - videoTime) }
+            return (group, (start: wall(syncCues[cues.first!].start), end: wall(syncCues[cues.last!].end)))
+        })
         Task { [syncTranslations, syncCues] in
             await syncTranslations?.prefetch(cues: sync.upcomingCues(at: now, count: 12))
             var shown: [SubtitleLine] = []
+            var shownGroups: [Int] = []
             for group in groups {
                 let original = sentences.text(of: group, in: syncCues)
                 if let syncTranslations {
@@ -711,10 +906,17 @@ extension AppState {
                 } else {
                     shown.append(SubtitleLine(stableID: group, original: original, translation: original))
                 }
+                shownGroups.append(group)
             }
             await MainActor.run { [weak self] in
-                guard let self, self.sync === sync, self.lines != shown else { return }
-                self.lines = shown
+                guard let self, self.sync === sync, refresh > self.syncShownRefresh else { return }
+                self.syncShownRefresh = refresh
+                if self.lines != shown { self.lines = shown }
+                for (group, line) in zip(shownGroups, shown) where !self.syncTranscribed.contains(group) {
+                    guard let span = spans[group] else { continue }
+                    self.syncTranscribed.insert(group)
+                    self.addToTranscript(line.original, line.translation, start: span.start, end: span.end)
+                }
             }
         }
     }
@@ -737,6 +939,15 @@ extension AppState {
     func previewLines() {
         lines = sampleLines
         draft = sampleDraft
+    }
+
+    /// `--snapshot` only: sample lines in the Transcript window.
+    func previewTranscript() {
+        let now = Date()
+        transcript = sampleLines.enumerated().map { index, line in
+            TranscriptEntry(original: line.original, translation: line.translation, language: "en",
+                            start: now.addingTimeInterval(Double(index - 3) * 4), end: now.addingTimeInterval(Double(index - 3) * 4 + 3))
+        }
     }
 
     fileprivate func updatePreview() {

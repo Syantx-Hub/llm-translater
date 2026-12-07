@@ -44,6 +44,9 @@ actor SubtitlePipeline {
         /// A line was dropped because the recognizer was unsure what was said.
         case unclear(String)
         case error(String)
+        /// The words so far of a line still being spoken, with when it began: when only
+        /// transcribing, so a subtitle file can find its place before the line ends.
+        case partialLine(String, spoken: SpokenSpan)
     }
 
     /// Below these, a line is more likely misheard than not. Measured on an M2: clear
@@ -96,7 +99,7 @@ actor SubtitlePipeline {
     /// Shorter audio is too little to trust a language guess.
     private let minSamplesForLanguage = 24_000
     private var finals: [Final] = []
-    private var latestDraft: (samples: [Float], isPause: Bool)?
+    private var latestDraft: (samples: [Float], isPause: Bool, spoken: SpokenSpan?)?
     /// The draft being decoded. A regular draft is cancelled when the speaker pauses or the
     /// utterance ends, so the pause draft (whose result a final can reuse) runs right away.
     private var decodingDraft: (isPause: Bool, task: Task<Transcript?, Never>)?
@@ -130,9 +133,9 @@ actor SubtitlePipeline {
     /// The newest source text of the line being spoken.
     private var liveSource: String?
 
-    /// Letters and digits of the current streaming phrase already shown as finished lines.
-    /// Counting characters (not sentences) lets a pause commit words without punctuation.
-    private var committedCharacters = 0
+    /// The part of the current streaming phrase already shown as finished lines. Kept as
+    /// text, not a count: Apple revises words it has already sent.
+    private var committedText = ""
     /// A pause was heard while Apple Speech transcribes: commit the live words on the next
     /// update (or shortly), without waiting for Apple to finish the phrase.
     private var pauseCommitPending = false
@@ -197,12 +200,16 @@ actor SubtitlePipeline {
                                 endedAt: Date()))
             latestDraft = nil
             cancelRegularDraft()
-        case .partial(_, false) where target != nil:
+        case .partial(_, false, _) where target != nil:
             // Translating shows finished lines only, so drafts while someone speaks would
             // just keep Whisper busy when the pause draft (the one a final reuses) arrives.
             return
-        case .partial(let samples, let isPause):
-            latestDraft = (samples, isPause)
+        case .partial(let samples, let isPause, let leadingSilence):
+            let rate = SystemAudioCapture.sampleRate
+            let now = Date()
+            latestDraft = (samples, isPause, leadingSilence.map {
+                SpokenSpan(start: now.addingTimeInterval(-Double(samples.count - $0) / rate), end: now)
+            })
             // A new pause means speech resumed since any draft now decoding, so that draft
             // is stale; free Whisper for this one.
             if isPause { decodingDraft?.task.cancel() }
@@ -228,7 +235,7 @@ actor SubtitlePipeline {
                 await finalize(finals.removeFirst())
             } else if let next = latestDraft {
                 latestDraft = nil
-                await draft(next.samples, isPause: next.isPause)
+                await draft(next.samples, isPause: next.isPause, spoken: next.spoken)
             } else {
                 break
             }
@@ -275,7 +282,7 @@ actor SubtitlePipeline {
             if trailingSilence > 0, commitsEarly { speakerPaused() }
             _ = leadingSilence
             samples = audio
-        case .partial(let audio, true): samples = audio
+        case .partial(let audio, true, _): samples = audio
         case .partial: return
         }
         guard autoDetect, !checkingLanguage, samples.count >= minSamplesForLanguage,
@@ -302,7 +309,7 @@ actor SubtitlePipeline {
         if let decoding = decodingDraft, !decoding.isPause { decoding.task.cancel() }
     }
 
-    private func draft(_ samples: [Float], isPause: Bool) async {
+    private func draft(_ samples: [Float], isPause: Bool, spoken: SpokenSpan?) async {
         let generation = utterance
         let t0 = Date()
         let task = Task { [transcriber, decodeLanguage] in try? await transcriber.transcribe(samples, language: decodeLanguage) }
@@ -319,6 +326,7 @@ actor SubtitlePipeline {
         guard finals.isEmpty else { return }
         // Language is only locked from finals: a half-second draft is too short to trust.
         showDraft(result.text)
+        if target == nil, let spoken { emit(.partialLine(result.text, spoken: spoken)) }
     }
 
     /// Shows the words being spoken (transcribe-only), and when translating, starts
@@ -327,7 +335,10 @@ actor SubtitlePipeline {
     /// translated: word order differs between languages (Burmese puts the verb last).
     private func showDraft(_ text: String) {
         liveSource = text
-        emit(.draft(DraftCaption(text: text, isTranslation: false)))
+        // Transcribing: the words go on from a line held mid-sentence, so the box grows
+        // ("Are you" → "Are you ready?") instead of starting over with "ready?".
+        let shown = target == nil && held != nil ? Self.join(Self.withoutFalseStop(held!.text), text) : text
+        emit(.draft(DraftCaption(text: shown, isTranslation: false)))
         guard translateDrafts, sourceNeedsTranslation else { return }
         let (complete, _) = Self.stableSplit(text)
         if !complete.isEmpty, translatedDraft?.text != complete, draftTranslation?.text != complete {
@@ -366,9 +377,13 @@ actor SubtitlePipeline {
 
     /// In-progress words from a streaming recognizer (Apple Speech), which does its own
     /// speech detection, so no segmenter or Whisper is involved.
-    func submitVolatile(_ text: String) {
+    func submitVolatile(_ text: String, speechStartedAt: Date? = nil) {
         guard !cancelled, !text.isEmpty else { return }
         lastActivity = Date()
+        if target == nil, !commitsEarly, let speechStartedAt {
+            // Following a subtitle file: the phrase so far can already place it.
+            emit(.partialLine(text, spoken: SpokenSpan(start: speechStartedAt, end: Date(), source: .appleSpeech)))
+        }
         var sentences = Self.sentences(in: uncommitted(text))
         // Apple Speech only finalizes a phrase after a stretch of silence, which a film's
         // background sound can delay by seconds, and it can keep a paragraph in one phrase.
@@ -408,23 +423,28 @@ actor SubtitlePipeline {
 
     /// `text` without the part already shown as lines.
     private func uncommitted(_ text: String) -> String {
-        guard committedCharacters > 0 else { return text }
-        var seen = 0
-        for index in text.indices where !SubtitleSync.normalize(String(text[index])).isEmpty {
-            seen += 1
-            if seen >= committedCharacters {
-                // Drop the separator after the committed part (", " or ". "), keep the rest.
-                let rest = text[text.index(after: index)...]
-                return String(rest.drop { $0.isWhitespace || $0.isPunctuation })
-            }
-        }
-        return ""
+        committedText.isEmpty ? text : Self.remainder(of: text, after: committedText)
+    }
+
+    /// What follows `committed` in `text`, found by words: the cut goes after the committed
+    /// part's last word, where it appears nearest the same place. Counting characters broke
+    /// when Apple revised a word already shown ("Of you're ready." became "Of course you're
+    /// ready.", and "e ready." came out as a line of its own).
+    static func remainder(of text: String, after committed: String) -> String {
+        let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        let done = committed.split(whereSeparator: \.isWhitespace).map { SubtitleSync.normalize(String($0)) }.filter { !$0.isEmpty }
+        guard let last = done.last else { return text }
+        let expected = min(done.count, words.count)
+        let cuts = max(1, done.count - 3)...max(1, min(words.count, done.count + 3))
+        let cut = cuts.filter { $0 <= words.count && SubtitleSync.normalize(words[$0 - 1]) == last }
+            .min { abs($0 - expected) < abs($1 - expected) } ?? expected
+        return words[cut...].joined(separator: " ")
     }
 
     /// Lines committed from Apple's running text have no timing of their own: the text
     /// trails the audio, so a subtitle file isn't positioned from them.
     private func commitEarly(_ text: String) {
-        committedCharacters += SubtitleSync.normalize(text).count
+        committedText += (committedText.isEmpty ? "" : " ") + text
         let inFlight = draftTranslation
         utterance += 1
         pendingDraftText = nil
@@ -441,7 +461,7 @@ actor SubtitlePipeline {
         Trace.log("stream final confidence \(confidence.map { String(format: "%.2f", $0) } ?? "-")")
         pauseCommitPending = false
         if hidesUnclearLines, let confidence, confidence < Self.minAppleConfidence {
-            committedCharacters = 0
+            committedText = ""
             utterance += 1
             pendingDraftText = nil
             draftTranslation?.task.cancel()
@@ -453,7 +473,7 @@ actor SubtitlePipeline {
         }
         let uncommittedFull = text
         let text = uncommitted(text)
-        committedCharacters = 0
+        committedText = ""
         guard !text.isEmpty else {
             emit(.draft(nil))
             return
@@ -538,7 +558,11 @@ actor SubtitlePipeline {
                         inFlight: (text: String, task: Task<String?, Never>)?,
                         finished: (text: String, translation: String)?) {
         var text = text, spoken = spoken, inFlight = inFlight, finished = finished
+        // The wait runs from the first piece: joining again doesn't restart it, so a string of
+        // unpunctuated pieces can't run on into one long line.
+        var heldSince: Date?
         if let held {
+            heldSince = held.since
             held.timer.cancel()
             self.held = nil
             text = Self.join(Self.withoutFalseStop(held.text), text)
@@ -548,9 +572,9 @@ actor SubtitlePipeline {
             inFlight = nil
             finished = nil
         }
-        if sourceNeedsTranslation, Self.isFragment(text, language: source) {
+        if joinsSentences, Self.isFragment(text, language: source, maxLength: target == nil ? 80 : 120) {
             inFlight?.task.cancel()
-            held = (text, endedAt, spoken, Date(), Task { [weak self] in
+            held = (text, endedAt, spoken, heldSince ?? Date(), Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(200))
                     guard let self, !Task.isCancelled else { return }
@@ -562,6 +586,10 @@ actor SubtitlePipeline {
         }
         emitLine(text, endedAt: endedAt, spoken: spoken, inFlight: inFlight, finished: finished)
     }
+
+    /// Translating, or transcribing live: a sentence cut by a pause becomes one line. Not
+    /// when following a subtitle file (no early commits), where only timing matters.
+    private var joinsSentences: Bool { sourceNeedsTranslation || (target == nil && commitsEarly) }
 
     private func heldIsDue(now: Date = Date()) -> Bool {
         guard let held else { return false }
@@ -579,11 +607,13 @@ actor SubtitlePipeline {
     /// A line to hold for its continuation: it doesn't end a sentence, and isn't already
     /// long. Whisper and Apple Speech both end every piece with a full stop, even "I told
     /// you that." cut by a pause, so in English a last word no sentence ends on counts too.
-    static func isFragment(_ text: String, language: String? = nil) -> Bool {
+    /// - Parameter maxLength: longer than this, it's a line already: about two lines of
+    ///   captions when transcribing, a long sentence when translating.
+    static func isFragment(_ text: String, language: String? = nil, maxLength: Int = 120) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespaces)
         guard let last = trimmed.last, last != "…", !trimmed.hasSuffix("...") else { return false }
         let words = trimmed.split(whereSeparator: \.isWhitespace)
-        guard words.count < 20, trimmed.count < 120 else { return false }
+        guard words.count < 20, trimmed.count < maxLength else { return false }
         if !endsSentence(trimmed) { return true }
         guard language == "en", last == ".", let word = words.last else { return false }
         return danglingWords.contains(word.lowercased().trimmingCharacters(in: .punctuationCharacters))

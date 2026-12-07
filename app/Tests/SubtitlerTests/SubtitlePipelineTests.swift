@@ -243,11 +243,33 @@ import Testing
         #expect(lines(updates).map(\.original) == ["Wait for me"])
     }
 
-    @Test func transcribingNeverHoldsLines() async throws {
-        let (pipeline, updates) = pipeline(transcriber: FakeTranscriber(script: [:]), target: nil)
+    @Test func followingASubtitleFileNeverHoldsLines() async throws {
+        let updates = Recorder<SubtitlePipeline.Update>()
+        let pipeline = SubtitlePipeline(transcriber: FakeTranscriber(script: [:]), translator: FakeTranslator(),
+                                        source: "en", target: nil, commitsEarly: false) { updates.append($0) }
         await pipeline.submitFinal("Wait for me", speechEndedAt: Date())
         try await Task.sleep(for: .milliseconds(100))
         #expect(lines(updates).map(\.original) == ["Wait for me"])
+    }
+
+    @Test func transcribingGrowsTheLineInsteadOfStartingOver() async throws {
+        let (pipeline, updates) = pipeline(transcriber: FakeTranscriber(script: [:]), target: nil)
+        await pipeline.submitFinal("Are you", speechEndedAt: Date())
+        await pipeline.submitVolatile("ready")
+        let drafts = updates.values.compactMap { if case .draft(let caption?) = $0 { caption.text } else { nil } }
+        #expect(drafts.last == "Are you ready")
+        await pipeline.submitFinal("ready?", speechEndedAt: Date())
+        await pipeline.flush()
+        #expect(lines(updates).map(\.original) == ["Are you ready?"])
+    }
+
+    @Test func revisedWordsDontLeaveScraps() {
+        // Apple sent "Of you're ready." (shown as a line), then revised it.
+        #expect(SubtitlePipeline.remainder(of: "Of course you're ready. You're a rock star", after: "Of you're ready.")
+                == "You're a rock star")
+        #expect(SubtitlePipeline.remainder(of: "Are you ready?", after: "Are you") == "ready?")
+        #expect(SubtitlePipeline.remainder(of: "No, no, no, stop", after: "No, no") == "no, stop")
+        #expect(SubtitlePipeline.remainder(of: "Look, Celia, we have to follow our passions.", after: "Look, Celia, we have to follow our passion.") == "")
     }
 
     @Test func fragmentsAndJoins() {

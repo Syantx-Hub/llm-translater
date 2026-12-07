@@ -66,9 +66,12 @@ struct CaptionsView: View {
                     labeledSlider("Clear after", value: $style.hideAfter, in: 2...15, format: "%.0f s")
                 }
                 Section("Content") {
-                    Toggle("Show original under translation", isOn: $style.showOriginal)
+                    Toggle("Show original text too", isOn: $style.showOriginal)
                     if style.showOriginal {
-                        labeledSlider("Original size", value: $style.originalScale, in: 0.3...0.9, format: "%.0f%%", scale: 100)
+                        Toggle("Learning layout: original on top, translation below", isOn: $style.originalOnTop)
+                            .help("For learning a language: the words as spoken are the big line, the translation the small one.")
+                        labeledSlider(style.originalOnTop ? "Translation size" : "Original size",
+                                      value: $style.originalScale, in: 0.3...0.9, format: "%.0f%%", scale: 100)
                     }
                     Toggle("Show words while someone is speaking", isOn: $style.showDrafts)
                         .disabled(state.mode == .translate)
@@ -100,7 +103,8 @@ struct CaptionsView: View {
             Rectangle().fill(.black.opacity(0.35)).frame(width: previewWidth, height: height * 0.18)
                 .offset(y: height * 0.41)
             CaptionLayer(style: style, lines: state.sampleLines, draft: state.sampleDraft,
-                         language: state.captionLanguage, scale: previewWidth / screen.width)
+                         language: state.captionLanguage, originalLanguage: state.originalLanguage,
+                         scale: previewWidth / screen.width)
         }
         .frame(width: previewWidth, height: height)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

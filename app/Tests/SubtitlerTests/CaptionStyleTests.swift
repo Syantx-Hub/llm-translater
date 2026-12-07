@@ -9,6 +9,7 @@ import Testing
         style.fontSize = 48
         style.position = .top
         style.lineCount = 3
+        style.originalOnTop = true
         style.font = .myanmarSangam
         style.textColor = Color(.sRGB, red: 1, green: 0.8, blue: 0, opacity: 1)
 
@@ -16,6 +17,7 @@ import Testing
         #expect(reloaded.fontSize == 48)
         #expect(reloaded.position == .top)
         #expect(reloaded.lineCount == 3)
+        #expect(reloaded.originalOnTop)
         #expect(reloaded.font == .myanmarSangam)
         let rgb = NSColor(reloaded.textColor).usingColorSpace(.sRGB)
         #expect(abs((rgb?.greenComponent ?? 0) - 0.8) < 0.01)

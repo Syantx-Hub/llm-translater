@@ -127,7 +127,59 @@ The first TTS run showed the clock drifting 0.15 s later per line. That was the 
 not the sync: sleeping 100 ms per chunk runs slower than real time. It now paces on an
 absolute schedule. A good lesson: check the measuring tool before trusting the measurement.
 
+### Finding the place fast, and again after a skip
+
+What cost the first lines of a film, measured with the harness below:
+
+- **Nothing was translated until the clock locked on.** Getting ready (cast lookup, names)
+  and the first batch then ran after the first line was found, so another ~10 s went by
+  with nothing on screen. Now translation starts with the session, from the top.
+- **Only finished lines counted.** Apple Speech finishes a phrase seconds after it's
+  spoken under film sound, and Whisper's segmenter runs a fast exchange into one 9-second
+  utterance. Now the words so far count too (`observePartial`): Whisper's drafts and
+  Apple's volatile results, each with the time the line began, are matched against the
+  *opening* of each cue. With `.fastResults` in this mode, Apple reports every second or so
+  instead of every ~4.
+- **A single line was trusted only if long (≥ 20 characters) and near-exact.** Now a line
+  of 12+ characters is enough when nothing else in the file comes close (≥ 0.7, and 0.25
+  above the best match more than 10 s away). A film can repeat lines word for word
+  (*Tears of Steel* replays its opening as a flashback), so even a long exact match needs
+  that margin; otherwise two lines have to agree.
+- **Two witnesses:** they must be different lines (a line's words so far and the finished
+  line are one witness), may differ by 2.5 s (end-timed clocks are good to about ±1.5 s),
+  and the one timed from the start of speech sets the clock.
+- **A skip** used to need two agreeing lines at the new place. A unique line now moves the
+  clock at once. With a batch translator, a skip also has to move the translation: the
+  position asked for during a batch used to be overwritten when the batch finished, so the
+  work carried on from the old place and the new lines never got translated (nothing on
+  screen after a skip). It's now kept and taken by the next batch.
+- **Pause:** besides exact zeros, output below −80 dBFS (players that fade or dither) and
+  audio that stops arriving at all count as paused.
+
+*Tears of Steel*, M2 8 GB. The time from the first subtitle due in each stretch until the
+clock is within 1 s of the truth, starting mid-film (A: 3:07, B: 5:55), and after a skip
+(C: pause 6 s at 0:15, then jump 3:27 → 5:55 at 0:40):
+
+| | Before (Whisper / Apple) | Now (Whisper / Apple) |
+|---|---|---|
+| A: start at 3:07 | +4.8 s / +7.6 s | **+3.6 s / +2.8 s** |
+| B: start at 5:55 | +8.0 s / +10.6 s | **+3.6 s** / +9.6 s (locked at +5.8 s, 1.2 s off, then corrected) |
+| C: after the skip | +5.3 s / +12.9 s | +5.3 s / **+6.2 s** |
+| C: after the pause | kept in sync | kept in sync |
+
+Starting at 0:00, *Tears of Steel* is a hard case: its first lines are all repeated in the
+flashback, so no single line can place it, and Whisper missed the first line entirely.
+
 ## Try it
+
+`--file` can play a film the way a viewer does: `--start S` begins part-way in,
+`--pause AT:SECONDS` and `--seek AT:TO` (repeatable) pause and skip, and `--stop AT` ends
+the run. It prints when the clock locked on in each stretch:
+
+```sh
+Subtitler --file film.m4a --sync film.en.srt --realtime --source en --translator off \
+  --start 187 --pause 15:6 --seek 40:355 --stop 75
+```
 
 `SubtitleSyncTests` simulate a video: they feed heard lines at wall-clock times and check
 the clock, seeks, pauses and drift. Run them:
@@ -140,7 +192,8 @@ cd app && swift test --filter SubtitleSync
 
 - `app/Sources/Subtitler/Sync/SubtitleSync.swift`: matching, anchor, pause detector
 - `app/Sources/Subtitler/Sync/SyncTranslations.swift`: look-ahead translation, reuse, language detect
-- `AppState.swift`: `startSync`, `updateSyncedCaptions` (100 ms tick)
+- `AppState.swift`: `startSync`, `updateSyncedCaptions` (50 ms tick)
+- `app/Sources/Subtitler/SyncScript.swift`, `FileRunner.swift`: the `--start/--pause/--seek` harness
 
 ## Further reading
 

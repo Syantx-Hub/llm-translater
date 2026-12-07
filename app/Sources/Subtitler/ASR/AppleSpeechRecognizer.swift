@@ -39,7 +39,8 @@ enum AppleSpeechError: LocalizedError {
 @available(macOS 26.0, *)
 final class AppleSpeechRecognizer: @unchecked Sendable {
     enum Event: Sendable {
-        case volatile(String)
+        /// `speechStartedAt`: when the phrase began, from the result's audio range.
+        case volatile(String, speechStartedAt: Date?)
         /// `speechEndedAt`: wall-clock estimate of when the phrase ended, for lag.
         /// `confidence`: Apple's average word confidence, 0–1.
         /// `speechStartedAt`: when the phrase began, from the result's audio range.
@@ -60,8 +61,13 @@ final class AppleSpeechRecognizer: @unchecked Sendable {
     private let lock = NSLock()
     private var fedSeconds: Double = 0
 
-    init(locale: Locale) {
+    /// Results sooner, a little less accurate: for following a subtitle file, where the
+    /// words only have to match the file's, and waiting costs lines on screen.
+    private let fastResults: Bool
+
+    init(locale: Locale, fastResults: Bool = false) {
         self.locale = locale
+        self.fastResults = fastResults
     }
 
     /// Installs the language's on-device assets if needed (a one-time download managed by
@@ -69,7 +75,7 @@ final class AppleSpeechRecognizer: @unchecked Sendable {
     func start(progress: @escaping @Sendable (Double) -> Void) async throws {
         // Progressive results plus per-word confidence, to hide lines Apple barely heard.
         let transcriber = SpeechTranscriber(
-            locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults],
+            locale: locale, transcriptionOptions: [], reportingOptions: fastResults ? [.volatileResults, .fastResults] : [.volatileResults],
             attributeOptions: [.transcriptionConfidence])
         if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
             let observation = request.progress.observe(\.fractionCompleted) { value, _ in progress(value.fractionCompleted) }
@@ -100,7 +106,8 @@ final class AppleSpeechRecognizer: @unchecked Sendable {
                                              speechStartedAt: now.addingTimeInterval(-startBehind),
                                              confidence: Self.confidence(of: result.text)))
                     } else {
-                        self.onEvent?(.volatile(text))
+                        let startBehind = max(0, self.audioFed - result.range.start.seconds)
+                        self.onEvent?(.volatile(text, speechStartedAt: Date().addingTimeInterval(-startBehind)))
                     }
                 }
             } catch {
