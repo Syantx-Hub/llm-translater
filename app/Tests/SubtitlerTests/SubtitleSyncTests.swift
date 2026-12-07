@@ -80,8 +80,101 @@ import Testing
     @Test func disagreeingWeakMatchesDontSync() {
         let sync = SubtitleSync(cues: cues, bias: .zero)
         sync.observe("I was waiting at the station", speechEndedAt: wall(66, anchor: t0))
-        sync.observe("Nobody answered phone", speechEndedAt: wall(69, anchor: t0.addingTimeInterval(40)))
+        sync.observe("No buddy answer the fun", speechEndedAt: wall(69, anchor: t0.addingTimeInterval(40)))
         #expect(!sync.isSynced)
+    }
+
+    @Test func oneShortLineSyncsWhenNothingElseInTheFileIsLikeIt() {
+        let sync = SubtitleSync(cues: cues, bias: .zero)
+        // 19 characters: too short for the old "strong" rule, but unique in the file.
+        sync.observe("Nobody answered the phone", speechEndedAt: wall(69, anchor: t0))
+        #expect(sync.isSynced)
+    }
+
+    @Test func aLineFoundInSeveralPlacesWaitsForASecond() {
+        let repeated = [
+            SubtitleCue(start: 10, end: 12, text: "Where are you going?"),
+            SubtitleCue(start: 20, end: 23, text: "I told you already."),
+            SubtitleCue(start: 500, end: 502, text: "Where are you going?"),
+        ]
+        let sync = SubtitleSync(cues: repeated, bias: .zero)
+        sync.observe("Where are you going?", speechEndedAt: wall(12, anchor: t0))
+        #expect(!sync.isSynced)
+    }
+
+    @Test func aSeekMovesTheClockOnTheFirstUniqueLine() throws {
+        let sync = SubtitleSync(cues: cues, bias: .zero)
+        sync.observe("I was waiting for you at the station for two hours", speechEndedAt: wall(66, anchor: t0))
+        // The viewer skips ahead 3 minutes: one clear line there is enough.
+        let skipped = t0.addingTimeInterval(-180)
+        sync.observe("We have to leave before the rain starts", speechEndedAt: wall(306, anchor: skipped))
+        let time = try #require(sync.videoTime(at: wall(310, anchor: skipped)))
+        #expect(abs(time - 310) < 0.01)
+    }
+
+    @Test func wordsSoFarLockTheClockBeforeTheLineEnds() throws {
+        let sync = SubtitleSync(cues: cues, bias: .zero)
+        // Two seconds into "I was waiting for you at the station for two hours."
+        sync.observePartial("I was waiting for you at the", spoken: SpokenSpan(start: wall(63, anchor: t0), end: wall(65, anchor: t0)))
+        let time = try #require(sync.videoTime(at: wall(65, anchor: t0)))
+        #expect(abs(time - 65) < 0.01)
+    }
+
+    @Test func oneLineIsNeverItsOwnSecondWitness() {
+        let repeated = [
+            SubtitleCue(start: 10, end: 13, text: "You're a jerk, Thom, and you know it."),
+            SubtitleCue(start: 500, end: 503, text: "You're a jerk, Thom, and you know it."),
+            SubtitleCue(start: 520, end: 523, text: "Look Celia, we have to follow our passions."),
+        ]
+        let sync = SubtitleSync(cues: repeated, bias: .zero)
+        let start = wall(10, anchor: t0)
+        // The words so far and then the whole line: one utterance, in two places at once.
+        sync.observePartial("You're a jerk, Thom", spoken: SpokenSpan(start: start, end: start.addingTimeInterval(1.5)))
+        sync.observe("You're a jerk, Thom, and you know it.", spoken: SpokenSpan(start: start, end: wall(13, anchor: t0)))
+        #expect(!sync.isSynced)
+    }
+
+    @Test func twoLinesAgreeingLockTheClock() throws {
+        let repeated = [
+            SubtitleCue(start: 10, end: 13, text: "You're a jerk, Thom, and you know it."),
+            SubtitleCue(start: 14, end: 17, text: "Look Celia, we have to follow our passions."),
+            SubtitleCue(start: 500, end: 503, text: "You're a jerk, Thom, and you know it."),
+            SubtitleCue(start: 504, end: 507, text: "Look Celia, we have to follow our passions."),
+        ]
+        let sync = SubtitleSync(cues: repeated, bias: .zero)
+        sync.observe("You're a jerk, Thom, and you know it.", spoken: SpokenSpan(start: wall(10, anchor: t0), end: wall(13, anchor: t0)))
+        sync.observePartial("Look Celia, we have", spoken: SpokenSpan(start: wall(14, anchor: t0), end: wall(15.5, anchor: t0)))
+        let time = try #require(sync.videoTime(at: wall(16, anchor: t0)))
+        #expect(abs(time - 16) < 0.01)
+    }
+
+    @Test func scriptedViewingMapsPlaybackToVideoTime() throws {
+        let script = SyncScript(arguments: ["--start", "20", "--pause", "10:5", "--seek", "30:300"])
+        #expect(script.videoTime(at: 4) == 24)
+        #expect(script.videoTime(at: 12) == nil) // paused
+        #expect(script.videoTime(at: 16) == 31) // resumed where it paused
+        #expect(script.videoTime(at: 31) == 301)
+        let video = (0..<400).map(Float.init) // one sample per second
+        let played = script.samples(from: video, rate: 1)
+        #expect(Array(played.prefix(12)) == [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 0, 0])
+        #expect(played[15] == 30 && played[30] == 300)
+        // No cue starts in the first two stretches; the first after the seek is due at once.
+        #expect(script.firstLines(of: cues).map(\.due) == [30])
+    }
+
+    @Test func pauseIsNearSilenceOrAudioThatStops() {
+        let events = Recorder<Bool>()
+        let detector = PlaybackSilenceDetector(seconds: 0.5, sampleRate: 16_000)
+        detector.onChange = { silent, _ in events.append(silent) }
+        let t = Date()
+        // A fade to −90 dBFS instead of exact zeros still counts.
+        detector.append([Float](repeating: 3e-5, count: 9_000), at: t)
+        detector.append([Float](repeating: 0.2, count: 1_600), at: t.addingTimeInterval(1))
+        // Then nothing arrives at all for a second.
+        detector.check(at: t.addingTimeInterval(1.2))
+        detector.check(at: t.addingTimeInterval(2))
+        detector.append([Float](repeating: 0.2, count: 1_600), at: t.addingTimeInterval(3))
+        #expect(events.values == [true, false, true, false])
     }
 
     @Test func unrelatedSpeechNeverSyncs() {
@@ -342,5 +435,30 @@ import Testing
         // A different file with the same name (other timings) isn't used.
         try SubtitleFile.srt([SubtitleCue(start: 7, end: 8, text: "x")]).write(to: copy, atomically: true, encoding: .utf8)
         #expect(SyncTranslations.existingTranslations(for: english, cues: cues, sentences: sentences, target: "my").isEmpty)
+    }
+}
+
+@Suite struct AutoPauseTests {
+    // Group 0: two cues with a gap (0–2, 3–5). Group 1: one cue (6–8).
+    let cues = [SubtitleCue(start: 0, end: 2, text: "Ich"), SubtitleCue(start: 3, end: 5, text: "gehe."),
+                SubtitleCue(start: 6, end: 8, text: "Gut.")]
+    let groups = [[0, 1], [2]]
+
+    @Test func pausesWhenTheLastCueEnds() {
+        #expect(AppState.endedGroup(left: [0], groups: groups, cues: cues, at: 5.05, except: nil) == 0)
+    }
+
+    @Test func aGapInsideASentenceIsNotItsEnd() {
+        #expect(AppState.endedGroup(left: [0], groups: groups, cues: cues, at: 2.1, except: nil) == nil)
+    }
+
+    @Test func aSeekAwayIsNotAnEnd() {
+        // Back before the line ended, or far past it.
+        #expect(AppState.endedGroup(left: [1], groups: groups, cues: cues, at: 1, except: nil) == nil)
+        #expect(AppState.endedGroup(left: [0], groups: groups, cues: cues, at: 60, except: nil) == nil)
+    }
+
+    @Test func neverPausesTwiceForOneLine() {
+        #expect(AppState.endedGroup(left: [1], groups: groups, cues: cues, at: 8.1, except: 1) == nil)
     }
 }

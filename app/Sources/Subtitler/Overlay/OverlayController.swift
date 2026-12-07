@@ -30,7 +30,10 @@ final class OverlayController {
         panel.contentView = NSHostingView(rootView: SubtitleOverlayView(state: state, style: style))
         // Follow the video: re-pick the screen when displays change, when the user switches
         // Spaces (e.g. into a full-screen player) and when another app comes forward.
-        let relayout: @Sendable (Notification) -> Void = { [weak self] _ in
+        let relayout: @Sendable (Notification) -> Void = { [weak self] note in
+            // Clicking Subtitler's own window (often on the other screen) isn't the video moving.
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
             MainActor.assumeIsolated { self?.layout(onlyIfVisible: true) }
         }
         observers = [

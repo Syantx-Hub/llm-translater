@@ -14,6 +14,11 @@ import Foundation
 /// `--sync SUBTITLES` runs Subtitle file mode instead: heard lines only position the file,
 /// and since the file starts playing when the run starts, it prints how far the sync clock
 /// is from the truth (positive: subtitles would show late). Use with `--realtime`.
+/// `--start S`, `--seek AT:TO` and `--pause AT:SECONDS` (repeatable) play the video as a
+/// viewer would, and the run reports how long after each first line the clock locked on.
+/// `--stop AT` ends the run after that many seconds of playback. `--transcribe` shows the
+/// words as they're spoken, like Transcribe mode; `--slow-results` turns off Apple Speech's
+/// fast results.
 enum FileRunner {
     static func run(arguments: [String]) async -> Int32 {
         func option(_ name: String) -> String? {
@@ -33,8 +38,13 @@ enum FileRunner {
         let syncPath = option("--sync")
 
         do {
-            let sync = try syncPath.map { SubtitleSync(cues: try SubtitleFile.read(URL(fileURLWithPath: $0))) }
-            let samples = try loadAudio(URL(fileURLWithPath: path))
+            let sync = try syncPath.map { LockedSync(SubtitleSync(cues: try SubtitleFile.read(URL(fileURLWithPath: $0)))) }
+            let script = SyncScript(arguments: arguments)
+            let loaded = try loadAudio(URL(fileURLWithPath: path))
+            var samples = script.samples(from: loaded, rate: SystemAudioCapture.sampleRate)
+            if let stop = option("--stop").flatMap(Double.init) {
+                samples = Array(samples.prefix(Int(stop * SystemAudioCapture.sampleRate)))
+            }
             print("[audio] \(String(format: "%.1f", Double(samples.count) / SystemAudioCapture.sampleRate)) s")
 
             // Any WhisperKit variant can be benchmarked, not just the catalog's.
@@ -71,24 +81,57 @@ enum FileRunner {
             let start = playbackStart.value // the audio "starts playing" now
             let observations = ObservationLog()
             let elapsed = { String(format: "%6.2f", Date().timeIntervalSince(start)) }
+            // Where the clock should be: the moment the video would have been at 0:00.
+            let truth = { (date: Date) -> Date? in
+                script.videoTime(at: date.timeIntervalSince(start)).map { date.addingTimeInterval(-$0) }
+            }
+            let locks = LockLog(script: script, cues: sync?.sync.cues ?? [])
+            let checkLock = {
+                guard let sync else { return }
+                let now = Date()
+                if let anchor = sync.with({ $0.anchor }), let expected = truth(now),
+                   abs(anchor.timeIntervalSince(expected)) < 1 {
+                    locks.locked(at: now.timeIntervalSince(start))
+                }
+            }
+            let silence = PlaybackSilenceDetector()
+            silence.onChange = { silent, since in
+                sync?.with { silent ? $0.pause(at: since) : $0.resume(at: since) }
+                print("[\(elapsed())] playback \(silent ? "paused" : "resumed")")
+                checkLock()
+            }
+            let onChunk = { (piece: [Float], offset: Int) in
+                guard sync != nil else { return }
+                silence.append(piece, at: start.addingTimeInterval(Double(offset) / SystemAudioCapture.sampleRate))
+            }
             let pipeline = SubtitlePipeline(
                 transcriber: transcriber, translator: translator, source: source,
                 // As in the app: sync only needs what was said, with exact timing.
-                target: sync == nil ? target : nil, commitsEarly: sync == nil
+                target: sync == nil && !arguments.contains("--transcribe") ? target : nil, commitsEarly: sync == nil
             ) { update in
+                if let sync, case .partialLine(let text, let spoken) = update {
+                    Trace.log("partial (began \(spoken.start.map { String(format: "%.2f", $0.timeIntervalSince(start)) } ?? "-")) \(text)")
+                    if let cue = sync.with({ $0.observePartial(text, spoken: spoken) }) {
+                        print("[\(elapsed())] early  \(text)  → cue \(cue + 1)")
+                    }
+                    checkLock()
+                    return
+                }
                 if let sync, case .line(let original, _, _, let spoken) = update {
                     guard let span = spoken else {
                         print("[\(elapsed())] heard  \(original)  (no timing; not used for sync)")
                         return
                     }
-                    let cue = sync.observe(original, spoken: span)
-                    let error = sync.anchor.map { String(format: "%+.2f s", $0.timeIntervalSince(start)) } ?? "not synced"
+                    let (cue, anchor, seen) = sync.with { ($0.observe(original, spoken: span), $0.anchor, $0.lastObservation) }
+                    let expected = truth(Date()) ?? start
+                    let error = anchor.map { String(format: "%+.2f s", $0.timeIntervalSince(expected)) } ?? "not synced"
+                    checkLock()
                     // Each end's own verdict on this line: + means subtitles would show late.
                     var ends = ""
-                    if let seen = sync.lastObservation, seen.last == cue ?? seen.last {
-                        let startError = seen.startAnchor.map { String(format: "%+.2f", $0.timeIntervalSince(start)) } ?? "  -  "
+                    if let seen, seen.last == cue ?? seen.last {
+                        let startError = seen.startAnchor.map { String(format: "%+.2f", $0.timeIntervalSince(expected)) } ?? "  -  "
                         ends = String(format: " [start %@, end %+.2f, cues %d-%d]", startError,
-                                      seen.endAnchor.timeIntervalSince(start), seen.first + 1, seen.last + 1)
+                                      seen.endAnchor.timeIntervalSince(expected), seen.first + 1, seen.last + 1)
                         observations.append(seen)
                     }
                     print("[\(elapsed())] heard  \(original)  → cue \(cue.map { String($0 + 1) } ?? "-"), clock \(error)\(ends)")
@@ -104,16 +147,17 @@ enum FileRunner {
                 case .detectedLanguage(let code): print("[\(elapsed())] detected language: \(code)")
                 case .unclear(let text): print("[\(elapsed())] hidden (unclear) \(text)")
                 case .error(let message): print("[\(elapsed())] error  \(message)")
+                case .partialLine: break
                 }
             }
 
             if speech.isBuiltIn, let source {
-                try await runAppleSpeech(samples, source: source, realtime: realtime, pipeline: pipeline)
+                try await runAppleSpeech(samples, source: source, realtime: realtime, pipeline: pipeline,
+                                         fastResults: !arguments.contains("--slow-results"), onChunk: onChunk)
                 await pipeline.flush()
                 await translator.stop()
                 if let sync {
-                    print("[sync] clock " + (sync.anchor.map { String(format: "%+.2f s (positive: subtitles late)", $0.timeIntervalSince(start)) } ?? "never synced"))
-                    observations.summary(start: start)
+                    report(sync, locks: locks, observations: observations, start: start, plain: script.isPlain)
                 }
                 print("[done] \(elapsed()) s")
                 return 0
@@ -129,7 +173,9 @@ enum FileRunner {
             let padded = samples + [Float](repeating: 0, count: Int(SystemAudioCapture.sampleRate))
             Trace.log("audio playback starts")
             for offset in stride(from: 0, to: padded.count, by: chunk) {
-                segmenter.append(Array(padded[offset..<min(offset + chunk, padded.count)]))
+                let piece = Array(padded[offset..<min(offset + chunk, padded.count)])
+                segmenter.append(piece)
+                onChunk(piece, offset)
                 if realtime { try await playbackPace(offset + chunk) }
             }
             sink.finish()
@@ -137,8 +183,7 @@ enum FileRunner {
             await pipeline.flush()
             await translator.stop()
             if let sync {
-                print("[sync] clock " + (sync.anchor.map { String(format: "%+.2f s (positive: subtitles late)", $0.timeIntervalSince(start)) } ?? "never synced"))
-                observations.summary(start: start)
+                report(sync, locks: locks, observations: observations, start: start, plain: script.isPlain)
             }
             print("[done] \(elapsed()) s")
             return 0
@@ -150,18 +195,19 @@ enum FileRunner {
 
     /// Streams the file through Apple Speech in 100 ms chunks, like live capture.
     private static func runAppleSpeech(_ samples: [Float], source: String, realtime: Bool,
-                                       pipeline: SubtitlePipeline) async throws {
+                                       pipeline: SubtitlePipeline, fastResults: Bool = false,
+                                       onChunk: ([Float], Int) -> Void = { _, _ in }) async throws {
         guard #available(macOS 26.0, *), let locale = await AppleSpeech.locale(for: source) else {
             throw SetupError.appleSpeechNeedsWhisper("Apple Speech can't recognise \(source).")
         }
-        let recognizer = AppleSpeechRecognizer(locale: locale)
+        let recognizer = AppleSpeechRecognizer(locale: locale, fastResults: fastResults)
         let (events, sink) = AsyncStream<AppleSpeechRecognizer.Event>.makeStream()
         recognizer.onEvent = { sink.yield($0) }
         try await recognizer.start { print("[download] Apple Speech assets \(Int($0 * 100))%") }
         let pump = Task {
             for await event in events {
                 switch event {
-                case .volatile(let text): await pipeline.submitVolatile(text)
+                case .volatile(let text, let started): await pipeline.submitVolatile(text, speechStartedAt: started)
                 case .final(let text, let ended, let started, let confidence):
                     await pipeline.submitFinal(text, speechEndedAt: ended, speechStartedAt: started, confidence: confidence)
                 }
@@ -182,6 +228,7 @@ enum FileRunner {
             let piece = Array(padded[offset..<min(offset + chunk, padded.count)])
             segmenter.append(piece)
             recognizer.append(piece)
+            onChunk(piece, offset)
             if realtime { try await playbackPace(offset + chunk) }
         }
         await recognizer.stop()
@@ -303,6 +350,45 @@ private final class LockedDate: @unchecked Sendable {
 }
 
 /// Every matched line's start- and end-based clock error, for the `--sync` summary.
+extension FileRunner {
+    fileprivate static func report(_ sync: LockedSync, locks: LockLog, observations: ObservationLog, start: Date, plain: Bool) {
+        if plain {
+            print("[sync] clock " + (sync.with { $0.anchor }.map { String(format: "%+.2f s (positive: subtitles late)", $0.timeIntervalSince(start)) } ?? "never synced"))
+            observations.summary(start: start)
+        }
+        locks.summary()
+    }
+}
+
+/// When the clock first locked on (within 1 s of the truth) in each stretch of playback.
+final class LockLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private let script: SyncScript
+    private let firstLines: [(piece: Int, due: Double)]
+    private var lockedAt: [Int: Double] = [:]
+
+    init(script: SyncScript, cues: [SubtitleCue]) {
+        self.script = script
+        firstLines = script.firstLines(of: cues)
+    }
+
+    func locked(at time: Double) {
+        guard let piece = script.pieces.lastIndex(where: { $0.at <= time }) else { return }
+        lock.withLock { if lockedAt[piece] == nil { lockedAt[piece] = time } }
+    }
+
+    func summary() {
+        let locked = lock.withLock { lockedAt }
+        for (piece, due) in firstLines {
+            let video = script.pieces[piece].video ?? 0
+            // Negative: the clock was already right when the line came (a pause it followed).
+            let verdict = locked[piece].map { String(format: "locked at %.1f s, %+.1f s after its first line", $0, $0 - due) }
+                ?? "never locked"
+            print(String(format: "[sync] from video %.0f s: first line due at %.1f s; %@", video, due, verdict))
+        }
+    }
+}
+
 private final class ObservationLog: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [SubtitleSync.Observation] = []

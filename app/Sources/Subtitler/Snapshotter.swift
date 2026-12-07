@@ -32,6 +32,7 @@ enum Snapshotter {
             ("subtitles", AnyView(SubtitleFileView(job: SubtitleJob(), state: state, models: models)), NSSize(width: 520, height: 560)),
             ("overlay", AnyView(SubtitleOverlayView(state: state, style: style).background(Color.gray)), NSSize(width: 1000, height: 320)),
             ("opensubtitles-key", AnyView(OpenSubtitlesKeySetup {}.padding(20)), NSSize(width: 560, height: 330)),
+            ("transcript", AnyView(TranscriptView(state: state)), NSSize(width: 520, height: 520)),
         ]
         for step in WelcomeView.Step.allCases {
             views.append(("welcome-\(step.rawValue)",
@@ -39,6 +40,7 @@ enum Snapshotter {
                           NSSize(width: 640, height: 680)))
         }
         state.previewLines()
+        state.previewTranscript()
 
         let startMode = state.mode
         for (name, view, size) in views {
@@ -55,6 +57,21 @@ enum Snapshotter {
             }
         }
         state.mode = startMode
+
+        // The learning layout: the spoken words big, the translation under them.
+        style.showOriginal = true
+        style.originalOnTop = true
+        state.previewLines()
+        renderBoth("overlay-learning", AnyView(SubtitleOverlayView(state: state, style: style).background(Color.gray)),
+                   NSSize(width: 1000, height: 320), into: out)
+        style.showOriginal = false
+        style.originalOnTop = false
+
+        // A word looked up in the Transcript window.
+        state.wordLookup.preview(word: "waiting", sentence: "I was waiting for you at the station.", language: "en",
+                                 explanation: "\"wait\", here in the past continuous: an action going on for a while.")
+        renderBoth("transcript-word", AnyView(TranscriptView(state: state)), NSSize(width: 520, height: 720), into: out)
+        state.wordLookup.close()
 
         // Cloud states: a live-mode warning, a whole-file estimate, and a cached file.
         let startTranslation = models.selectedTranslation

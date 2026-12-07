@@ -17,10 +17,26 @@ let package = Package(
         // Pinned for WhisperKit's transitive use: 1.4+ calls Swift runtime functions
         // (swift_initBorrow) that shipping macOS versions don't have, so the app fails to launch.
         .package(url: "https://github.com/apple/swift-collections.git", "1.1.0"..<"1.4.0"),
-        // Runs the Silero voice-activity model (MIT, bundled in Resources).
-        .package(url: "https://github.com/microsoft/onnxruntime-swift-package-manager.git", exact: "1.19.2"),
     ],
     targets: [
+        // ONNX Runtime runs the Silero voice-activity model (MIT, bundled in Resources).
+        // Microsoft deleted its Swift package repo and download host in Nov 2026, so its
+        // Objective-C bindings are vendored unmodified from that repo at 1.24.2 (commit
+        // b7fb7f7, see Vendor/OnnxRuntimeBindings/LICENSE) and the C library comes from a
+        // mirror. The checksum is Microsoft's own for this file, so only identical bytes build.
+        // shortcut: third-party mirror URL, move the zip to our own release if it ever goes.
+        .binaryTarget(
+            name: "onnxruntime",
+            url: "https://github.com/selim6167-lab/onnxruntime-swift-package-manager/releases/download/1.24.2/pod-archive-onnxruntime-c-1.24.2.zip",
+            checksum: "f7100a992d2a8135168c8afd831e6a58b465349101982aa58b3e11d36e600b54"
+        ),
+        .target(
+            name: "OnnxRuntimeBindings",
+            dependencies: ["onnxruntime"],
+            path: "Vendor/OnnxRuntimeBindings",
+            exclude: ["LICENSE"],
+            cxxSettings: [.define("SPM_BUILD")]
+        ),
         // Prebuilt llama.cpp with Metal, used to run GGUF translation models natively.
         .binaryTarget(
             name: "llama",
@@ -31,7 +47,7 @@ let package = Package(
             name: "Subtitler",
             dependencies: [
                 .product(name: "WhisperKit", package: "WhisperKit"),
-                .product(name: "onnxruntime", package: "onnxruntime-swift-package-manager"),
+                "OnnxRuntimeBindings",
                 "llama",
             ],
             path: "Sources/Subtitler",
@@ -47,5 +63,6 @@ let package = Package(
             path: "Tests/SubtitlerTests",
             swiftSettings: testSwiftSettings
         ),
-    ]
+    ],
+    cxxLanguageStandard: .cxx17
 )

@@ -13,7 +13,8 @@ struct SubtitleOverlayView: View {
     @ObservedObject var style: CaptionStyle
 
     var body: some View {
-        CaptionLayer(style: style, lines: state.lines, draft: state.draft, language: state.captionLanguage)
+        CaptionLayer(style: style, lines: state.lines, draft: state.draft, language: state.captionLanguage,
+                     originalLanguage: state.originalLanguage)
     }
 }
 
@@ -48,6 +49,8 @@ struct CaptionLayer: View {
     let lines: [SubtitleLine]
     let draft: DraftCaption?
     let language: String
+    /// The language of the original words, for its font (Burmese needs its own).
+    var originalLanguage = ""
     /// 1 on screen; smaller in the settings preview so it matches the real proportions.
     var scale: Double = 1
 
@@ -73,24 +76,33 @@ struct CaptionLayer: View {
     private func content(_ slot: CaptionSlot) -> some View {
         switch slot {
         case .line(let line):
-            captionText(line.translation)
-            if style.showOriginal, line.original != line.translation {
-                Text(line.original)
-                    .font(.system(size: style.fontSize * style.originalScale * scale))
-                    .foregroundStyle(style.textColor.opacity(0.7))
+            let both = style.showOriginal && line.original != line.translation
+            if both, style.originalOnTop {
+                captionText(line.original, in: originalLanguage)
+                smallText(line.translation, in: language)
+            } else {
+                captionText(line.translation, in: language)
+                if both { smallText(line.original, in: originalLanguage) }
             }
         case .live(let draft):
             // Exactly the style of the finished line it turns into, so every caption
             // setting applies to both and nothing jumps when the line is finished.
-            captionText(draft.text)
+            captionText(draft.text, in: language)
         }
     }
 
-    private func captionText(_ text: String) -> some View {
+    private func captionText(_ text: String, in language: String) -> some View {
         Text(text)
             .font(style.captionFont(for: language, scale: scale))
             .foregroundStyle(style.textColor)
             .lineSpacing(style.fontSize * style.lineSpacing * scale)
+    }
+
+    /// The second line of a pair (the original, or in the learning layout the translation).
+    private func smallText(_ text: String, in language: String) -> some View {
+        Text(text)
+            .font(style.captionFont(for: language, scale: scale * style.originalScale))
+            .foregroundStyle(style.textColor.opacity(0.7))
     }
 }
 

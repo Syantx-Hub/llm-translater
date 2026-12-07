@@ -20,7 +20,7 @@ import Testing
     }
 
     private func partials(_ events: [SpeechSegmenter.Event]) -> [[Float]] {
-        events.compactMap { if case .partial(let s, _) = $0 { s } else { nil } }
+        events.compactMap { if case .partial(let s, _, _) = $0 { s } else { nil } }
     }
 
     @Test func silenceProducesNothing() {
@@ -119,5 +119,17 @@ import Testing
         let fast = try #require(finals(run(input, tuning: .fast)).first)
         let accurate = try #require(finals(run(input, tuning: .accurate)).first)
         #expect(fast.trailing < accurate.trailing)
+    }
+}
+
+/// The bundled Silero model loads and runs through ONNX Runtime (the vendored bindings).
+@Suite struct SileroVADTests {
+    @Test func loadsAndHearsNoSpeechInSilence() throws {
+        let vad = try #require(SileroVAD())
+        let silence = [Float](repeating: 0, count: vad.frameSize)
+        for _ in 0..<10 { #expect(!vad.isSpeech(silence)) }
+        let p = vad.probability(silence)
+        // Exactly 0 is what a failed run returns; the model itself never says exactly 0.
+        #expect(p > 0 && p < 0.2, "p = \(p)")
     }
 }

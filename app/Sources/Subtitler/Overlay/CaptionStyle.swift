@@ -69,6 +69,9 @@ final class CaptionStyle: ObservableObject {
     @Published var lineCount: Int { didSet { save(lineCount, "lineCount") } }
     @Published var showOriginal: Bool { didSet { save(showOriginal, "showOriginal") } }
     @Published var originalScale: Double { didSet { save(originalScale, "originalScale") } }
+    /// For learning a language: the spoken words on top at full size, the translation
+    /// below at `originalScale`. Applies when `showOriginal` is on.
+    @Published var originalOnTop: Bool { didSet { save(originalOnTop, "originalOnTop") } }
     /// Show in-progress text while someone is still speaking.
     @Published var showDrafts: Bool { didSet { save(showDrafts, "showDrafts") } }
     /// Seconds of quiet before captions clear.
@@ -96,6 +99,7 @@ final class CaptionStyle: ObservableObject {
         lineCount = value("lineCount") ?? 1
         showOriginal = value("showOriginal") ?? (d.object(forKey: "showOriginal") as? Bool) ?? false
         originalScale = value("originalScale") ?? 0.5
+        originalOnTop = value("originalOnTop") ?? false
         showDrafts = value("showDrafts") ?? true
         hideAfter = value("hideAfter") ?? 6
     }
@@ -112,6 +116,7 @@ final class CaptionStyle: ObservableObject {
         backgroundOpacity = fresh.backgroundOpacity; cornerRadius = fresh.cornerRadius
         position = fresh.position; offset = fresh.offset; maxWidth = fresh.maxWidth
         lineCount = fresh.lineCount; showOriginal = fresh.showOriginal; originalScale = fresh.originalScale
+        originalOnTop = fresh.originalOnTop
         showDrafts = fresh.showDrafts; hideAfter = fresh.hideAfter
     }
 

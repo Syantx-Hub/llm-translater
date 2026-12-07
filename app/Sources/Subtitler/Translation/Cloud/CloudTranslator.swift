@@ -77,12 +77,14 @@ actor CloudTranslator: BatchTranslating {
         return try await translate("Hello, how are you?", from: "en", to: "my", context: [])
     }
 
-    private func complete(_ prompt: CloudAdapter.Prompt) async throws -> String {
-        if let lastRequest, minInterval > 0 {
-            let wait = minInterval - Date().timeIntervalSince(lastRequest)
-            if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
-        }
-        lastRequest = Date()
+    func complete(_ prompt: CloudAdapter.Prompt) async throws -> String {
+        // Take the next slot before waiting: a second request arriving meanwhile (a word
+        // explained during a whole-file run) then waits for the slot after it.
+        let now = Date()
+        let slot = lastRequest.map { max(now, $0.addingTimeInterval(minInterval)) } ?? now
+        lastRequest = slot
+        let wait = slot.timeIntervalSince(now)
+        if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
         let started = Date()
         let data: Data
         do {

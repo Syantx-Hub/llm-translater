@@ -23,13 +23,31 @@ final class SubtitleSync {
     /// A match that disagreed with the current anchor; a second one that agrees with it
     /// means the video jumped (seek, ad break, next episode).
     private var pendingAnchor: Date?
+    /// When the line behind `pendingAnchor` was spoken. Agreement has to come from another
+    /// line: the words so far and the finished line of one utterance aren't two witnesses.
+    private var pendingUtterance: Date?
+    /// Whether `pendingAnchor` and `anchor` came from the start of speech, which is good to
+    /// a few tenths of a second, rather than the end, good to about ±1.5 s.
+    private var pendingFromStart = false
+    private var anchorFromStart = false
 
     /// Two matches agreeing within this are the same position.
     private let agreement: TimeInterval = 1.5
+    /// Two lines confirming a new place may disagree by this much: a clock taken from the
+    /// end of a line is only good to about ±1.5 s (cue ends are padded), and the lines
+    /// that follow fine-tune it.
+    private let witnessAgreement: TimeInterval = 2.5
     /// How far from the expected position a synced search looks.
     private let searchWindow: TimeInterval = 45
     private let minScore = 0.55
     private let strongScore = 0.8
+    /// A match this good that no other place in the file comes close to is trusted on its
+    /// own, without waiting for a second line: the first line of dialogue, or the first after
+    /// a seek, is enough.
+    private let uniqueScore = 0.7
+    private let uniqueMargin = 0.25
+    /// Places closer than this count as the same place when judging uniqueness.
+    private let samePlace: TimeInterval = 10
 
     /// A constant bias to take out of the clock: how late each kind of anchor comes out with
     /// each engine (positive: subtitles would show late). Measured on Tears of Steel (real
@@ -143,6 +161,10 @@ final class SubtitleSync {
         var match = bestMatch(text, near: near)
         if near != nil, (match?.score ?? 0) < minScore { match = bestMatch(text, near: nil) }
         guard let match, match.score >= minScore else { return nil }
+        // How much better this place is than anywhere else in the file. A film can repeat a
+        // line word for word (a flashback), and then even a perfect match proves nothing.
+        let margin = match.score >= uniqueScore ? match.score - runnerUp(text, awayFrom: cues[match.first].start) : 0
+        let unique = text.count >= 12 && match.score >= uniqueScore && margin >= uniqueMargin
         let endAnchor = speechEndedAt.addingTimeInterval(-cues[match.last].end)
         // The start only counts if the heard line begins where the first cue does.
         let startAnchor = spoken.start.flatMap { start in
@@ -151,30 +173,93 @@ final class SubtitleSync {
         }
         let bias = self.bias ?? Bias.of(spoken.source)
         let candidate = startAnchor.map { $0.addingTimeInterval(-bias.start) } ?? endAnchor.addingTimeInterval(-bias.end)
+        let utterance = spoken.start ?? speechEndedAt
         lastObservation = Observation(first: match.first, last: match.last, score: match.score,
                                       startAnchor: startAnchor, endAnchor: endAnchor, usedStart: startAnchor != nil)
 
         if let anchor {
             if abs(candidate.timeIntervalSince(anchor)) < agreement {
-                // Same position: nudge towards it to follow small drift.
-                self.anchor = anchor.addingTimeInterval(candidate.timeIntervalSince(anchor) * 0.3)
+                // Same position: nudge towards it to follow small drift, and most of the way
+                // when a clock taken from a line's end first gets one from a line's start.
+                let fromStart = startAnchor != nil
+                let weight = fromStart && !anchorFromStart ? 0.7 : 0.3
+                self.anchor = anchor.addingTimeInterval(candidate.timeIntervalSince(anchor) * weight)
+                anchorFromStart = anchorFromStart || fromStart
                 pendingAnchor = nil
+                pendingUtterance = nil
                 return match.last
             }
-            return adopt(candidate, strong: false, cue: match.last)
+            // Elsewhere: a seek or skip. A unique line moves the clock at once.
+            return adopt(candidate, strong: unique, cue: match.last, utterance: utterance, fromStart: startAnchor != nil)
         }
-        let strong = match.score >= strongScore && text.count >= 20
-        return adopt(candidate, strong: strong, cue: match.last)
+        let strong = unique || (match.score >= strongScore && text.count >= 20 && margin >= 0.1)
+        return adopt(candidate, strong: strong, cue: match.last, utterance: utterance, fromStart: startAnchor != nil)
     }
 
-    /// Takes a new position once it is confirmed: one strong match, or two agreeing ones.
-    private func adopt(_ candidate: Date, strong: Bool, cue: Int) -> Int? {
-        if strong || pendingAnchor.map({ abs($0.timeIntervalSince(candidate)) < agreement }) == true {
-            anchor = candidate
+    /// The words so far of a line still being spoken, with when it began (`spoken.start`).
+    /// Only the start of a cue can match words so far, so they're compared with the same
+    /// length of each cue's opening. Lets the clock lock on while the first line is still
+    /// being said, instead of after it ends: a recognizer can take seconds to finish a
+    /// phrase under film sound, or run a whole exchange into one.
+    @discardableResult
+    func observePartial(_ heard: String, spoken: SpokenSpan) -> Int? {
+        guard let start = spoken.start, pausedAt == nil else { return nil }
+        let text = Self.normalize(heard)
+        guard text.count >= 12 else { return nil }
+        let heardBigrams = Self.bigrams(text)
+        let scores = cues.indices.map { prefixScore(heardBigrams, length: text.count, from: $0) }
+        guard let best = scores.indices.max(by: { scores[$0] < scores[$1] }), scores[best] >= uniqueScore else { return nil }
+        let bias = self.bias ?? Bias.of(spoken.source)
+        let candidate = start.addingTimeInterval(-cues[best].start - bias.start)
+        // Already there: the finished line will fine-tune the clock.
+        if let anchor, abs(candidate.timeIntervalSince(anchor)) < agreement { return nil }
+        let runnerUp = scores.indices.filter { abs(cues[$0].start - cues[best].start) > samePlace }.map { scores[$0] }.max() ?? 0
+        return adopt(candidate, strong: scores[best] - runnerUp >= uniqueMargin, cue: best, utterance: start, fromStart: true)
+    }
+
+    /// How well the words so far match the opening of the cues from `first` on.
+    private func prefixScore(_ heard: [String: Int], length: Int, from first: Int) -> Double {
+        var joined = ""
+        for index in first..<min(first + 4, cues.count) {
+            joined += normalized[index]
+            if joined.count >= length { break }
+        }
+        // A little more than was heard: recognizers add or drop a word here and there.
+        return Self.dice(heard, Self.bigrams(String(joined.prefix(length + length / 8 + 2))))
+    }
+
+    /// Takes a new position once it is confirmed: one strong match, or two agreeing ones
+    /// from different lines. Of two witnesses, the one timed from the start of speech sets
+    /// the clock (or their average, when both are).
+    private func adopt(_ candidate: Date, strong: Bool, cue: Int, utterance: Date, fromStart: Bool) -> Int? {
+        let agrees = pendingAnchor.map { abs($0.timeIntervalSince(candidate)) < witnessAgreement } == true
+            && pendingUtterance.map { abs($0.timeIntervalSince(utterance)) > 0.5 } == true
+        if strong || agrees {
+            var best = candidate
+            if agrees, !strong, let pending = pendingAnchor {
+                if pendingFromStart == fromStart {
+                    best = pending.addingTimeInterval(candidate.timeIntervalSince(pending) / 2)
+                } else if pendingFromStart {
+                    best = pending
+                }
+            }
+            anchor = best
+            anchorFromStart = fromStart || (agrees && pendingFromStart)
             pendingAnchor = nil
+            pendingUtterance = nil
             return cue
         }
-        pendingAnchor = candidate
+        // Keep the first witness of this place; a different place replaces it.
+        if !(pendingAnchor.map { abs($0.timeIntervalSince(candidate)) < witnessAgreement } == true) {
+            pendingAnchor = candidate
+            pendingUtterance = utterance
+            pendingFromStart = fromStart
+        } else if fromStart, !pendingFromStart {
+            // Same place, better timed: keep this one.
+            pendingAnchor = candidate
+            pendingUtterance = utterance
+            pendingFromStart = true
+        }
         return nil
     }
 
@@ -190,13 +275,27 @@ final class SubtitleSync {
         var best: Match?
         for first in cues.indices {
             if let window, !window.contains(cues[first].start) { continue }
-            var joined = ""
-            for last in first..<min(first + 4, cues.count) {
-                joined += normalized[last]
-                let score = Self.dice(heard, Self.bigrams(joined))
-                if score > (best?.score ?? 0) { best = Match(first: first, last: last, score: score) }
-                if joined.count > text.count * 2 { break }
-            }
+            let match = bestRun(heard, textLength: text.count, from: first)
+            if match.score > (best?.score ?? 0) { best = match }
+        }
+        return best
+    }
+
+    /// The best score anywhere at least `samePlace` seconds from `time`.
+    private func runnerUp(_ text: String, awayFrom time: TimeInterval) -> Double {
+        let heard = Self.bigrams(text)
+        return cues.indices.filter { abs(cues[$0].start - time) > samePlace }
+            .map { bestRun(heard, textLength: text.count, from: $0).score }.max() ?? 0
+    }
+
+    private func bestRun(_ heard: [String: Int], textLength: Int, from first: Int) -> Match {
+        var best = Match(first: first, last: first, score: 0)
+        var joined = ""
+        for last in first..<min(first + 4, cues.count) {
+            joined += normalized[last]
+            let score = Self.dice(heard, Self.bigrams(joined))
+            if score > best.score { best = Match(first: first, last: last, score: score) }
+            if joined.count > textLength * 2 { break }
         }
         return best
     }
@@ -253,30 +352,48 @@ final class SubtitleSync {
     }
 }
 
-/// Detects that playback paused: when a player pauses, the Mac's output goes digitally
-/// silent (exact zeros), which a quiet scene never is.
+/// Detects that playback paused: when a player pauses, the Mac's output goes silent below
+/// anything a recording has (a quiet scene still has room tone, around −60 dBFS), or the
+/// audio stops arriving at all.
 final class PlaybackSilenceDetector: @unchecked Sendable {
     private let lock = NSLock()
     private var silentSamples = 0
     private var isSilent = false
+    private var lastAudio: Date?
     private let threshold: Int
+    private let seconds: Double
+    /// −80 dBFS: some players fade out or dither instead of sending exact zeros.
+    static let silenceLevel: Float = 1e-4
     var onChange: (@Sendable (_ silent: Bool, _ since: Date) -> Void)?
 
     /// - Parameter seconds: how long output must be silent to count as paused.
     init(seconds: Double = 0.6, sampleRate: Double = SystemAudioCapture.sampleRate) {
+        self.seconds = seconds
         threshold = Int(seconds * sampleRate)
     }
 
-    func append(_ samples: [Float]) {
-        let silentChunk = samples.allSatisfy { abs($0) < 1e-5 }
+    func append(_ samples: [Float], at now: Date = Date()) {
+        let silentChunk = samples.allSatisfy { abs($0) < Self.silenceLevel }
         lock.lock()
         silentSamples = silentChunk ? silentSamples + samples.count : 0
         let nowSilent = silentSamples >= threshold
         let changed = nowSilent != isSilent
         isSilent = nowSilent
+        lastAudio = now
         let silentFor = Double(silentSamples) / SystemAudioCapture.sampleRate
         lock.unlock()
         guard changed else { return }
-        onChange?(nowSilent, Date().addingTimeInterval(nowSilent ? -silentFor : 0))
+        onChange?(nowSilent, now.addingTimeInterval(nowSilent ? -silentFor : 0))
+    }
+
+    /// Called regularly: audio that stopped arriving (some capture paths deliver nothing
+    /// while the Mac is silent) counts as a pause from the last buffer.
+    func check(at now: Date = Date()) {
+        lock.lock()
+        guard !isSilent, let lastAudio, now.timeIntervalSince(lastAudio) >= seconds else { lock.unlock(); return }
+        isSilent = true
+        silentSamples = threshold
+        lock.unlock()
+        onChange?(true, lastAudio)
     }
 }

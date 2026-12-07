@@ -61,9 +61,9 @@ fi
 # own OpenSubtitles key in ~/Library/Application Support/Subtitler/.env.
 rm -f "$APP/Contents/Resources/Secrets.env"
 
-# Sign inside-out: the framework first, then the app (no --deep).
-codesign --force --sign "$IDENTITY" "$APP/Contents/Frameworks/llama.framework"
-codesign --force --sign "$IDENTITY" "$APP"
+# Sign inside-out: the framework first, then the app (no --deep). One codesign run signs
+# both in order, so macOS asks for the signing key once per build, not twice.
+codesign --force --sign "$IDENTITY" "$APP/Contents/Frameworks/llama.framework" "$APP"
 
 echo "Built $APP"
 if [[ $OPEN == 1 ]]; then

@@ -85,6 +85,19 @@ stop is dropped when joining. Measured with a `say` clip ("Frank, I told you tha
 [0.8 s] we are not doing this again."): one line with both recognizers, where it used to
 be two.
 
+**Transcribing works the same way.** A piece cut by a pause is held too, and the words
+that follow are shown after it, so the box grows ("Are you" → "Are you ready?") instead of
+blanking and starting over; the wait runs from the first piece and the line stops growing
+at about 80 characters. Apple Speech runs with `.fastResults` here: without it, results
+came in bursts about every 4 s (late, then a rush of words), with it about every second.
+"Are you ready" showed at 4.8 s instead of 7.8 s on the *Tears of Steel* clip, at some cost
+in accuracy ("How's it" → "Has it"); Translate keeps the slower, more accurate results.
+
+**Apple revises words it has already sent** ("Of you're ready." becomes "Of course you're
+ready."). The part already shown was tracked by character count, so a revision cut the
+next line in the wrong place and scraps like "e ready." flashed up as lines. The shown
+part is now kept as text and found again by its last word.
+
 **Context.** The last 6 lines go to the translator (MADLAD ignores them). An LLM gets
 the whole line in one request instead of sentence by sentence, and Gemma remembers what
 it translated, so the next line sees earlier translations too.

@@ -46,7 +46,9 @@ struct SubtitlerApp: App {
         let style = CaptionStyle()
         _models = StateObject(wrappedValue: models)
         _style = StateObject(wrappedValue: style)
-        _state = StateObject(wrappedValue: AppState(models: models, style: style))
+        let state = AppState(models: models, style: style)
+        _state = StateObject(wrappedValue: state)
+        state.registerHotKeys()
     }
 
     var body: some Scene {
@@ -72,6 +74,11 @@ struct SubtitlerApp: App {
             CaptionsView(state: state, style: style)
         }
         .windowResizability(.contentSize)
+
+        Window("Transcript", id: "transcript") {
+            TranscriptView(state: state)
+        }
+        .defaultSize(width: 520, height: ScreenFit.height(640))
 
         Window("Find Subtitles", id: "find-subtitles") {
             SubtitleSearchView(search: subtitleSearch, state: state)
@@ -132,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The `Window` scenes' ids.
-    static let windowIDs = ["main", "welcome", "captions", "find-subtitles", "subtitles", "models"]
+    static let windowIDs = ["main", "welcome", "captions", "transcript", "find-subtitles", "subtitles", "models"]
 
     @MainActor
     static func updateActivationPolicy(ignoring closing: NSWindow? = nil) {

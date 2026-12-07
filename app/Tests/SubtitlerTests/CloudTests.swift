@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 @testable import Subtitler
 
@@ -11,9 +12,12 @@ actor FakeBatchTranslator: BatchTranslating {
     private(set) var films: [FilmContext] = []
     private(set) var castRequests = 0
 
-    init(batchSize: Int = 3, quotaAfter: Int? = nil) {
+    private let delay: Duration
+
+    init(batchSize: Int = 3, quotaAfter: Int? = nil, delay: Duration = .zero) {
         self.batchSize = batchSize
         self.quotaAfter = quotaAfter
+        self.delay = delay
     }
 
     func start() async throws {}
@@ -35,6 +39,7 @@ actor FakeBatchTranslator: BatchTranslating {
                         context: [String], film: FilmContext) async throws -> [String] {
         if let quotaAfter, batches.count >= quotaAfter { throw CloudError.quotaExhausted("per day") }
         batches.append(lines)
+        if delay > .zero { try await Task.sleep(for: delay) }
         contexts.append(context)
         films.append(film)
         return lines.map { "[\(target)] \($0)" }
@@ -199,6 +204,45 @@ actor FakeBatchTranslator: BatchTranslating {
         #expect(store.read("openai") == nil)
         #expect(!store.contains("openai") && store.hint("openai") == nil)
     }
+
+    /// Every key of a store sits in one Keychain item, so macOS asks once, not once per key.
+    @Test func keepsSeveralKeysInOneItem() throws {
+        let store = KeychainStore(servicePrefix: "com.syantxhub.subtitler.tests.\(UUID().uuidString).")
+        defer { try? store.delete("apiKey"); try? store.delete("password") }
+        try store.save("key-FAKE-1111", for: "apiKey")
+        try store.save("pw-FAKE-2222", for: "password")
+        #expect(store.read("apiKey") == "key-FAKE-1111" && store.read("password") == "pw-FAKE-2222")
+        #expect(store.hint("apiKey") == "••••1111" && store.hint("password") == "••••2222")
+        let items: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrService as String: store.servicePrefix + "password"]
+        #expect(SecItemCopyMatching(items as CFDictionary, nil) == errSecItemNotFound)
+        try store.delete("apiKey")
+        #expect(store.read("password") == "pw-FAKE-2222" && !store.contains("apiKey"))
+    }
+
+    /// A key an older build saved as an item of its own is moved into the shared item.
+    @Test func movesAKeySavedByAnOlderBuild() throws {
+        let store = KeychainStore(servicePrefix: "com.syantxhub.subtitler.tests.\(UUID().uuidString).")
+        defer { try? store.delete("openai"); try? store.delete("tmdb") }
+        let legacy: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                     kSecAttrService as String: store.servicePrefix + "openai",
+                                     kSecAttrAccount as String: "api-key",
+                                     kSecAttrComment as String: "••••9999"]
+        var item = legacy
+        item[kSecValueData as String] = Data("sk-old-FAKE-9999".utf8)
+        #expect(SecItemAdd(item as CFDictionary, nil) == errSecSuccess)
+        try store.save("tmdb-FAKE-3333", for: "tmdb")
+        #expect(store.hint("openai") == "••••9999") // shown before it's ever read
+        #expect(store.read("openai") == "sk-old-FAKE-9999")
+        #expect(SecItemCopyMatching(legacy as CFDictionary, nil) == errSecItemNotFound)
+        KeychainStore.forgetLoaded() // read back from the Keychain, not memory
+        #expect(store.read("openai") == "sk-old-FAKE-9999" && store.read("tmdb") == "tmdb-FAKE-3333")
+        #expect(store.hint("openai") == "••••9999")
+        try store.delete("openai")
+        try store.delete("tmdb")
+        KeychainStore.forgetLoaded()
+        #expect(store.read("openai") == nil && !store.contains("tmdb"))
+    }
 }
 
 @Suite struct CloudFileRunTests {
@@ -219,6 +263,20 @@ actor FakeBatchTranslator: BatchTranslating {
         #expect(film.cast.contains("siblings: casual"))
         #expect(film.position == 6.0 / 7.0) // the third batch starts at sentence 6 of 7
         #expect(film.cast.hasSuffix("From the viewer (trust this over the above):\nLine 7 is the boss."))
+    }
+
+    @Test func aSeekDuringABatchMovesTheNextBatchThere() async throws {
+        let cues = (0..<40).map { SubtitleCue(start: Double($0) * 3, end: Double($0) * 3 + 2, text: "Line \($0 + 1).") }
+        let sentences = SubtitleSentences(cues: cues)
+        let translator = FakeBatchTranslator(batchSize: 3, delay: .milliseconds(150))
+        let sync = SyncTranslations(cues: cues, sentences: sentences, translator: translator, source: "en", target: "my")
+        await sync.prefetch(cues: [0, 1, 2])
+        try await Task.sleep(for: .milliseconds(50)) // the first batch is running
+        await sync.prefetch(cues: [30, 31, 32])        // the viewer skipped ahead
+        // Wait for the second batch (generously: tests run in parallel).
+        for _ in 0..<100 where await translator.batches.count < 2 { try await Task.sleep(for: .milliseconds(30)) }
+        let batches = await translator.batches
+        #expect(batches.dropFirst().first?.first == "Line 31.", "batches: \(batches)")
     }
 
     @Test func castRequestSamplesALongScript() {
@@ -399,6 +457,24 @@ actor FakeBatchTranslator: BatchTranslating {
         let result = try await translator.translateBatch(["one", "two", "three"], from: "en", to: "my", context: [], film: FilmContext())
         #expect(result == ["A", "B", "C"])
         #expect(sent.values.count == 3)
+    }
+
+    /// A word explained while a batch waits for its turn still keeps to the rate limit.
+    @Test func requestsArrivingTogetherAreStillSpacedOut() async throws {
+        let times = Recorder<Date>()
+        let translator = CloudTranslator(provider: .groq, model: "openai/gpt-oss-20b", baseURL: CloudProvider.groq.baseURL!,
+                                         secrets: MemorySecretStore(["groq": "gsk_FAKE0000"]),
+                                         limits: RateLimits(requestsPerMinute: 300)) { request in // 0.2 s apart
+            times.append(Date())
+            return (self.reply("ok"), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!)
+        }
+        async let first = translator.translate("one", from: "en", to: "my", context: [])
+        async let second = translator.explain("one", in: "one two", from: "en", to: "my")
+        async let third = translator.translate("two", from: "en", to: "my", context: [])
+        _ = try await (first, second, third)
+        let sorted = times.values.sorted()
+        #expect(sorted.count == 3)
+        for (a, b) in zip(sorted, sorted.dropFirst()) { #expect(b.timeIntervalSince(a) > 0.18) }
     }
 
     @Test func refusesToStartWithoutAKey() async {

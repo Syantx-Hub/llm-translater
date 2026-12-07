@@ -338,6 +338,8 @@ struct ControlPanel: View {
         HStack {
             Button("Captions…") { show("captions") }
                 .help("Font, size, colours and position of the subtitles, with a live preview.")
+            Button("Transcript…") { show("transcript") }
+                .help("Every line heard this session. Hear a line again, slower, or copy it.")
             Button("Models…") { show("models") }
                 .help("Download speech and translation models, or set up cloud translation.")
             Button {
